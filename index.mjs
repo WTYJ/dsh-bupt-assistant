@@ -245,7 +245,14 @@ export function createBuptAssistantPlugin(overrides = {}) {
         }
       }
 
-      // Mount Agent tool + systemPrompt.context radar injection
+      // Mount Agent tool + systemPrompt.context radar injection (strictly scoped to exportDir)
+      const isMatchingExportWorkspace = (agent, cfg) => {
+        const activeWs = workspaceOf(agent);
+        if (!activeWs) return false;
+        const paths = resolveEffectivePaths(cfg);
+        return resolve(activeWs) === resolve(paths.exportDir);
+      };
+
       const installAgentCapabilities = ({ tools, systemPrompt }) => {
         if (tools && typeof tools.register === 'function') {
           const refreshTool = Object.freeze({
@@ -280,7 +287,7 @@ export function createBuptAssistantPlugin(overrides = {}) {
                 },
               ],
             },
-            async execute() {
+            async execute(_args, exec) {
               const cfg = getConfig();
               if (!cfg.enabled) {
                 return {
@@ -290,6 +297,16 @@ export function createBuptAssistantPlugin(overrides = {}) {
                   examCount: 0,
                   radarLines: [],
                   message: '北邮个人助理插件当前已关闭。',
+                };
+              }
+              if (exec?.agent && !isMatchingExportWorkspace(exec.agent, cfg)) {
+                return {
+                  ok: false,
+                  syncedAt: '',
+                  todoCount: 0,
+                  examCount: 0,
+                  radarLines: [],
+                  message: '当前会话工作区与北邮日程导出目录不匹配，已跳过刷新。',
                 };
               }
               const summary = await syncEngine.syncNow({ reason: 'agent-tool' });
@@ -314,7 +331,12 @@ export function createBuptAssistantPlugin(overrides = {}) {
             },
           });
 
-          tools.register(refreshTool);
+          tools.register(refreshTool, {
+            when: ({ agent } = {}) => {
+              const cfg = getConfig();
+              return Boolean(cfg.enabled && isMatchingExportWorkspace(agent, cfg));
+            },
+          });
         }
 
         if (systemPrompt && typeof systemPrompt.context === 'function') {
@@ -325,13 +347,12 @@ export function createBuptAssistantPlugin(overrides = {}) {
               const cfg = getConfig();
               if (!cfg.enabled || !cfg.contextInject?.enabled) return '';
 
-              const paths = resolveEffectivePaths(cfg);
-              const activeWs = workspaceOf(assembly?.agent);
-              // Only inject into sessions whose workspace matches the configured export directory
-              if (activeWs && resolve(activeWs) !== resolve(paths.exportDir)) {
+              // Strictly inject only into sessions whose workspace matches the configured export directory
+              if (!isMatchingExportWorkspace(assembly?.agent, cfg)) {
                 return '';
               }
 
+              const paths = resolveEffectivePaths(cfg);
               const radar = extractRadarPreview(paths.scheduleFile);
               if (!radar.hasFile) return '';
 

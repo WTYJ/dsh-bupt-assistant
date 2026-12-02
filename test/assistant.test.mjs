@@ -101,8 +101,8 @@ test('plugin HTTP API enforces loopback, saves credentials without echoing, and 
         },
       },
       tools: {
-        register(t) {
-          registeredTools.set(t.name, t);
+        register(t, opts) {
+          registeredTools.set(t.name, { tool: t, opts });
         },
       },
       systemPrompt: {
@@ -200,7 +200,7 @@ test('plugin HTTP API enforces loopback, saves credentials without echoing, and 
     await getCall.done;
     assert.equal(getCall.res.statusCode, 200);
     assert.equal(getCall.res.json.meta.name, 'dsh-bupt-assistant');
-    assert.equal(getCall.res.json.meta.version, '1.0.0');
+    assert.equal(getCall.res.json.meta.version, '1.0.1');
 
     const saveCredCall = makeHttpMocks({
       method: 'POST',
@@ -234,10 +234,20 @@ test('plugin HTTP API enforces loopback, saves credentials without echoing, and 
     assert.match(promptInWs, /bupt_refresh_schedule/);
     const promptOtherWs = promptHooks[0].text({ agent: { workspace: '/tmp/other-workspace' } });
     assert.equal(promptOtherWs, '');
+    const promptNoWs = promptHooks[0].text({ agent: {} });
+    assert.equal(promptNoWs, '');
 
-    const refreshTool = registeredTools.get('bupt_refresh_schedule');
-    assert.ok(refreshTool);
-    const toolOut = await refreshTool.execute();
+    const refreshEntry = registeredTools.get('bupt_refresh_schedule');
+    assert.ok(refreshEntry?.tool);
+    assert.equal(refreshEntry.opts.when({ agent: { workspace: env.ws } }), true);
+    assert.equal(refreshEntry.opts.when({ agent: { workspace: '/tmp/other-workspace' } }), false);
+    assert.equal(refreshEntry.opts.when({ agent: {} }), false);
+
+    const blockedOut = await refreshEntry.tool.execute({}, { agent: { workspace: '/tmp/other-workspace' } });
+    assert.equal(blockedOut.ok, false);
+    assert.match(blockedOut.message, /不匹配/);
+
+    const toolOut = await refreshEntry.tool.execute({}, { agent: { workspace: env.ws } });
     assert.equal(toolOut.ok, true);
     assert.equal(toolOut.todoCount, 1);
 
