@@ -16,10 +16,14 @@ function createTempEnv() {
   return { root, ws, data, configFile, cleanup: () => rmSync(root, { recursive: true, force: true }) };
 }
 
-function makeHttpMocks({ method = 'GET', body = null, remoteAddress = '127.0.0.1' } = {}) {
+const ownerConnection = { admit: () => ({ peer: { principal: { kind: 'owner' } } }) };
+const PKG_VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+
+function makeHttpMocks({ method = 'GET', body = null, remoteAddress = '127.0.0.1', headers: reqHeaders = null } = {}) {
   const req = new EventEmitter();
   req.method = method;
   req.socket = { remoteAddress };
+  req.headers = reqHeaders ?? (method === 'POST' ? { 'content-type': 'application/json' } : {});
 
   const headers = {};
   let resolveEnd;
@@ -90,6 +94,7 @@ test('plugin HTTP API enforces loopback, saves credentials without echoing, and 
     const cleanups = [];
 
     const mockCtx = {
+      connection: ownerConnection,
       effect(fn) {
         const d = fn();
         if (typeof d === 'function') cleanups.push(d);
@@ -200,7 +205,7 @@ test('plugin HTTP API enforces loopback, saves credentials without echoing, and 
     await getCall.done;
     assert.equal(getCall.res.statusCode, 200);
     assert.equal(getCall.res.json.meta.name, 'dsh-bupt-assistant');
-    assert.equal(getCall.res.json.meta.version, '1.0.1');
+    assert.equal(getCall.res.json.meta.version, PKG_VERSION);
 
     const saveCredCall = makeHttpMocks({
       method: 'POST',
@@ -252,6 +257,88 @@ test('plugin HTTP API enforces loopback, saves credentials without echoing, and 
     assert.equal(toolOut.todoCount, 1);
 
     for (const c of cleanups) c();
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('plugin HTTP API requires authenticated DSH owner, enforces JSON Content-Type, and stays Cordis strict-proxy safe', async () => {
+  const env = createTempEnv();
+  try {
+    const routes = new Map();
+    const injected = new Map();
+    const rawCtx = {
+      webServer: {
+        register(route) {
+          routes.set(route.path, route.handler);
+          return () => routes.delete(route.path);
+        },
+      },
+      inject(deps, cb) {
+        injected.set(deps.join(','), cb);
+      },
+      effect(fn) {
+        fn?.();
+      },
+    };
+    const strictCtx = new Proxy(rawCtx, {
+      get(target, prop) {
+        if (prop === 'connection' || prop === 'tools' || prop === 'systemPrompt') {
+          throw new Error(`cannot get property "${String(prop)}" without inject`);
+        }
+        return target[prop];
+      },
+    });
+
+    createBuptAssistantPlugin({
+      getCredentialStatus: async () => ({ ok: true, ucloud: { configured: false }, academic: { configured: false } }),
+    }).apply(strictCtx, {
+      configFile: env.configFile,
+      autoSync: { enabled: false, syncOnStartup: false },
+    });
+
+    const handler = routes.get(API_ROUTE);
+    assert.ok(handler);
+
+    // 1. Before connection service is injected -> fail closed 503
+    const beforeAuth = makeHttpMocks({ method: 'GET' });
+    handler(beforeAuth.req, beforeAuth.res);
+    await beforeAuth.done;
+    assert.equal(beforeAuth.res.statusCode, 503);
+
+    // 2. Inject connection service -> test 401, 403, 415, and 200
+    let admissionResult = { rejection: 401 };
+    injected.get('connection')?.({
+      connection: { admit: () => admissionResult },
+      effect() {},
+    });
+
+    const unauth = makeHttpMocks({ method: 'GET' });
+    handler(unauth.req, unauth.res);
+    await unauth.done;
+    assert.equal(unauth.res.statusCode, 401);
+
+    admissionResult = { peer: { principal: { kind: 'guest' } } };
+    const guest = makeHttpMocks({ method: 'GET' });
+    handler(guest.req, guest.res);
+    await guest.done;
+    assert.equal(guest.res.statusCode, 403);
+
+    admissionResult = { peer: { principal: { kind: 'owner' } } };
+    const badCt = makeHttpMocks({
+      method: 'POST',
+      body: { action: 'syncNow' },
+      headers: { 'content-type': 'text/plain' },
+    });
+    handler(badCt.req, badCt.res);
+    await badCt.done;
+    assert.equal(badCt.res.statusCode, 415);
+
+    const okGet = makeHttpMocks({ method: 'GET' });
+    handler(okGet.req, okGet.res);
+    await okGet.done;
+    assert.equal(okGet.res.statusCode, 200);
+    assert.equal(okGet.res.json.ok, true);
   } finally {
     env.cleanup();
   }

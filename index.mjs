@@ -98,6 +98,19 @@ export function createBuptAssistantPlugin(overrides = {}) {
       const logger = ctx?.logger?.(name) ?? console;
       const baseConfig = normalizeConfig(rawConfig);
       let runtimeConfig = resolveLiveConfig(baseConfig);
+      let activeConnection = null;
+
+      if (typeof ctx?.inject === 'function') {
+        ctx.inject(['connection'], (connectionCtx) => {
+          const connection = connectionCtx.connection;
+          activeConnection = connection;
+          connectionCtx.effect?.(() => () => {
+            if (activeConnection === connection) activeConnection = null;
+          }, `${name}: settings authentication`);
+        });
+      } else {
+        activeConnection = ctx?.connection ?? null;
+      }
 
       const getConfig = () => {
         runtimeConfig = resolveLiveConfig(baseConfig);
@@ -143,6 +156,16 @@ export function createBuptAssistantPlugin(overrides = {}) {
                 sendJson(response, 403, { ok: false, error: 'Forbidden' });
                 return;
               }
+              if (typeof activeConnection?.admit !== 'function') {
+                sendJson(response, 503, { ok: false, error: 'authentication-unavailable' });
+                return;
+              }
+              const admission = activeConnection.admit(request);
+              if (admission?.peer?.principal?.kind !== 'owner') {
+                const status = admission?.rejection === 401 ? 401 : 403;
+                sendJson(response, status, { ok: false, error: status === 401 ? 'unauthorized' : 'forbidden' });
+                return;
+              }
               try {
                 const cfg = getConfig();
                 const paths = resolveEffectivePaths(cfg);
@@ -160,6 +183,10 @@ export function createBuptAssistantPlugin(overrides = {}) {
                 }
 
                 if (request.method === 'POST') {
+                  if (request.headers?.['content-type']?.split(';', 1)[0].trim().toLowerCase() !== 'application/json') {
+                    sendJson(response, 415, { ok: false, error: 'unsupported-media-type' });
+                    return;
+                  }
                   const body = await readJsonBody(request);
                   const action = body?.action || 'saveSettings';
 
