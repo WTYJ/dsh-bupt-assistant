@@ -151,22 +151,30 @@ export function createBuptAssistantPlugin(overrides = {}) {
           ctx.webServer.register({
             kind: 'exact',
             path: API_ROUTE,
-            handler: async (request, response) => {
+            auth: 'required',
+            handler: async (request, response, peer) => {
               if (!isLoopbackRequest(request)) {
                 sendJson(response, 403, { ok: false, error: 'Forbidden' });
                 return;
               }
-              if (typeof activeConnection?.admit !== 'function') {
-                sendJson(response, 503, { ok: false, error: 'authentication-unavailable' });
-                return;
-              }
-              const admission = activeConnection.admit(request);
-              if (admission?.peer?.principal?.kind !== 'owner') {
-                const status = admission?.rejection === 401 ? 401 : 403;
-                sendJson(response, status, { ok: false, error: status === 401 ? 'unauthorized' : 'forbidden' });
-                return;
-              }
               try {
+                let admittedPeer = peer;
+                if (admittedPeer === undefined) {
+                  if (typeof activeConnection?.admit !== 'function') {
+                    sendJson(response, 503, { ok: false, error: 'authentication-unavailable' });
+                    return;
+                  }
+                  const admission = activeConnection.admit(request);
+                  if (admission?.peer?.principal?.kind !== 'owner') {
+                    const status = admission?.rejection === 401 ? 401 : 403;
+                    sendJson(response, status, { ok: false, error: status === 401 ? 'unauthorized' : 'forbidden' });
+                    return;
+                  }
+                  admittedPeer = admission.peer;
+                } else if (admittedPeer?.principal?.kind !== 'owner') {
+                  sendJson(response, 403, { ok: false, error: 'forbidden' });
+                  return;
+                }
                 const cfg = getConfig();
                 const paths = resolveEffectivePaths(cfg);
 

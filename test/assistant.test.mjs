@@ -339,6 +339,18 @@ test('plugin HTTP API requires authenticated DSH owner, enforces JSON Content-Ty
     await okGet.done;
     assert.equal(okGet.res.statusCode, 200);
     assert.equal(okGet.res.json.ok, true);
+
+    // 3. DSH 0.3.0 webserver pre-admitted peer (3rd arg) works without calling connection.admit
+    const guestPeer = makeHttpMocks({ method: 'GET' });
+    handler(guestPeer.req, guestPeer.res, { principal: { kind: 'guest' } });
+    await guestPeer.done;
+    assert.equal(guestPeer.res.statusCode, 403);
+
+    const ownerPeer = makeHttpMocks({ method: 'GET' });
+    handler(ownerPeer.req, ownerPeer.res, { principal: { kind: 'owner' } });
+    await ownerPeer.done;
+    assert.equal(ownerPeer.res.statusCode, 200);
+    assert.equal(ownerPeer.res.json.ok, true);
   } finally {
     env.cleanup();
   }
