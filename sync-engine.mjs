@@ -256,6 +256,10 @@ export function createSyncEngine({
     }
 
     // 5. Render & atomically merge into 待办与日程.md
+    const radarOptions = {
+      morningClassRadarEnabled: cfg.academicSync?.morningClassRadarEnabled !== false,
+      ignoreCourseKeywords: cfg.academicSync?.ignoreCourseKeywords || [],
+    };
     const syncBlock = buildSyncBlock({
       nowMs,
       todayIso,
@@ -266,6 +270,7 @@ export function createSyncEngine({
       upcomingAssignments: ucloudBundle.upcomingAssignments,
       scheduleData: academicBundle.scheduleData,
       exams: academicBundle.exams,
+      radarOptions,
     });
 
     const existingScheduleMd = existsSync(paths.scheduleFile)
@@ -384,8 +389,46 @@ export function createSyncEngine({
     };
   }
 
+  function rerenderFromCache() {
+    try {
+      const cfg = getConfig();
+      const paths = resolveEffectivePaths(cfg);
+      const prevState = readJsonSafe(paths.stateFile, null);
+      if (!prevState || (!prevState.ucloud && !prevState.academic)) return false;
+      const now = nowFn();
+      const nowMs = now.getTime();
+      const todayIso = formatIsoDate(toBeijingDateParts(now));
+      const syncedAtText = prevState.lastRunAt || formatBeijingNow(now);
+      const radarOptions = {
+        morningClassRadarEnabled: cfg.academicSync?.morningClassRadarEnabled !== false,
+        ignoreCourseKeywords: cfg.academicSync?.ignoreCourseKeywords || [],
+      };
+      const syncBlock = buildSyncBlock({
+        nowMs,
+        todayIso,
+        syncedAtText,
+        ucloudStatus: { configured: Boolean(prevState.ucloud), warning: '' },
+        academicStatus: { configured: Boolean(prevState.academic), warning: '' },
+        todos: prevState.ucloud?.todos || [],
+        upcomingAssignments: prevState.ucloud?.upcomingAssignments || [],
+        scheduleData: prevState.academic?.scheduleData || null,
+        exams: prevState.academic?.exams || [],
+        radarOptions,
+      });
+      const existingScheduleMd = existsSync(paths.scheduleFile)
+        ? readFileSync(paths.scheduleFile, 'utf8')
+        : '# 待办与日程\n\n## ✍️ 个人手记待办与日程\n\n- （平时随手记在这里，自动同步不会覆盖这一区）\n';
+      const mergedMarkdown = mergeSyncBlockIntoMarkdown(existingScheduleMd, syncBlock);
+      writeAtomic(paths.scheduleFile, mergedMarkdown);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   return {
     syncNow,
+    rerenderFromCache,
     applySchedule,
     stop,
     getStatus,

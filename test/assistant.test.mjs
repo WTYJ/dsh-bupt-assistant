@@ -229,7 +229,8 @@ test('plugin HTTP API enforces loopback, saves credentials without echoing, and 
     const scheduleMd = readFileSync(join(env.ws, '待办与日程.md'), 'utf8');
     assert.match(scheduleMd, /- 记得取快递/);
     assert.match(scheduleMd, /【光电检测技术】光学实验报告/);
-    assert.match(scheduleMd, /明天有早八.*光电检测技术/);
+    assert.match(scheduleMd, /明天有早八（11-24（周二））：光电检测技术/);
+    assert.doesNotMatch(scheduleMd, /记得提前定闹钟/);
     assert.match(scheduleMd, /临近考试.*激光原理/);
     assert.doesNotMatch(scheduleMd, /重要日子/);
 
@@ -237,6 +238,7 @@ test('plugin HTTP API enforces loopback, saves credentials without echoing, and 
     const promptInWs = promptHooks[0].text({ agent: { workspace: env.ws } });
     assert.match(promptInWs, /光学实验报告/);
     assert.match(promptInWs, /bupt_refresh_schedule/);
+    assert.match(promptInWs, /切勿拿来催早起/);
     const promptOtherWs = promptHooks[0].text({ agent: { workspace: '/tmp/other-workspace' } });
     assert.equal(promptOtherWs, '');
     const promptNoWs = promptHooks[0].text({ agent: {} });
@@ -351,6 +353,132 @@ test('plugin HTTP API requires authenticated DSH owner, enforces JSON Content-Ty
     await ownerPeer.done;
     assert.equal(ownerPeer.res.statusCode, 200);
     assert.equal(ownerPeer.res.json.ok, true);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('morning-class radar shows exact weekday/date at early morning, honors ignoreCourseKeywords and toggle, and scopes tools via tools.include', async () => {
+  const env = createTempEnv();
+  try {
+    mkdirSync(env.ws, { recursive: true });
+    const routes = new Map();
+    const includedRegistries = [];
+    const cleanups = [];
+
+    const mockCtx = {
+      connection: ownerConnection,
+      effect(fn) {
+        const d = fn();
+        if (typeof d === 'function') cleanups.push(d);
+      },
+      webServer: {
+        register(route) {
+          routes.set(route.path, route.handler);
+          return () => routes.delete(route.path);
+        },
+      },
+      tools: {
+        include(registry) {
+          includedRegistries.push(registry);
+          return () => {};
+        },
+        register() {
+          throw new Error('should prefer tools.include when available');
+        },
+      },
+      systemPrompt: { context() {} },
+    };
+
+    const plugin = createBuptAssistantPlugin({
+      // 2026-12-24 Thursday 00:05 Beijing (early morning after midnight)
+      nowFn: () => new Date('2026-12-24T00:05:00+08:00'),
+      getCredentialStatus: async () => ({
+        ok: true,
+        ucloud: { configured: true },
+        academic: { configured: true },
+      }),
+      cliRunner: async (_paths, _sub, args) => {
+        const tool = args[0];
+        if (tool === 'ucloud.todos' || tool === 'ucloud.upcoming_assignments') {
+          return { ok: true, data: { items: [] } };
+        }
+        if (tool === 'academic.schedule') {
+          return {
+            ok: true,
+            data: {
+              term_start: '2026-09-07',
+              items: [
+                { name: '通信原理I', teacher: '张老师', room: '4-238', weekday: 4, slots: [3, 4], weeks: [16] },
+                { name: '激光原理', teacher: '吴老师', room: '3-540', weekday: 5, slots: [3, 4, 5], weeks: [16] },
+              ],
+            },
+          };
+        }
+        if (tool === 'academic.exams') {
+          return { ok: true, data: { items: [] } };
+        }
+        return { ok: false, error: { code: 'UNKNOWN', message: 'unknown' } };
+      },
+    });
+
+    plugin.apply(mockCtx, {
+      configFile: env.configFile,
+      autoSync: { enabled: false, syncOnStartup: false },
+      exportMarkdown: { dir: env.ws },
+      paths: { buptAgentDir: env.root },
+    });
+
+    // 1. tools.include scoping: unscoped returns tool, export ws returns tool, other desktop ws returns []
+    assert.equal(includedRegistries.length, 1);
+    const reg = includedRegistries[0];
+    assert.deepEqual(reg.getAll().map((t) => t.name), ['bupt_refresh_schedule']);
+    assert.equal(reg.get('bupt_refresh_schedule')?.name, 'bupt_refresh_schedule');
+    assert.deepEqual(reg.getAll({ workspace: env.ws }).map((t) => t.name), ['bupt_refresh_schedule']);
+    assert.deepEqual(reg.getAll({ workspace: '/tmp/other-desktop-project' }), []);
+    assert.equal(reg.get('bupt_refresh_schedule', { workspace: '/tmp/other-desktop-project' }), undefined);
+
+    // 2. Sync at 00:05 Thu -> radar shows BOTH Thu (today) and Fri (tomorrow) with explicit dates and no alarm nag
+    const handler = routes.get(API_ROUTE);
+    const syncCall = makeHttpMocks({ method: 'POST', body: { action: 'syncNow' } });
+    handler(syncCall.req, syncCall.res);
+    await syncCall.done;
+    assert.equal(syncCall.res.statusCode, 200);
+    let md = readFileSync(join(env.ws, '待办与日程.md'), 'utf8');
+    assert.match(md, /今天上午有课（12-24（周四））：通信原理I/);
+    assert.match(md, /明天上午有课（12-25（周五））：激光原理/);
+    assert.doesNotMatch(md, /记得提前定闹钟/);
+
+    // 3. Updating ignoreCourseKeywords via saveSettings immediately rerenders cached Markdown
+    const ignoreCall = makeHttpMocks({
+      method: 'POST',
+      body: { action: 'saveSettings', patch: { academicSync: { ignoreCourseKeywords: '激光原理, 通信原理' } } },
+    });
+    handler(ignoreCall.req, ignoreCall.res);
+    await ignoreCall.done;
+    assert.equal(ignoreCall.res.statusCode, 200);
+    assert.deepEqual(ignoreCall.res.json.settings.academicSync.ignoreCourseKeywords, ['激光原理', '通信原理']);
+    md = readFileSync(join(env.ws, '待办与日程.md'), 'utf8');
+    assert.doesNotMatch(md, /今天上午有课/);
+    assert.doesNotMatch(md, /明天上午有课/);
+    assert.match(md, /未来 72 小时内暂无紧急 DDL、上午课程或临近考试/);
+
+    // 4. Turning off morningClassRadarEnabled also omits morning class radar even with empty ignore list
+    const offCall = makeHttpMocks({
+      method: 'POST',
+      body: {
+        action: 'saveSettings',
+        patch: { academicSync: { morningClassRadarEnabled: false, ignoreCourseKeywords: [] } },
+      },
+    });
+    handler(offCall.req, offCall.res);
+    await offCall.done;
+    assert.equal(offCall.res.statusCode, 200);
+    md = readFileSync(join(env.ws, '待办与日程.md'), 'utf8');
+    assert.match(md, /上午课雷达已关闭/);
+    assert.match(md, /通信原理I/); // full schedule table below is still preserved
+
+    for (const c of cleanups) c();
   } finally {
     env.cleanup();
   }

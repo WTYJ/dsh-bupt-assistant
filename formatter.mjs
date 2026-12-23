@@ -138,6 +138,31 @@ export function parseExamDateIso(exam) {
   return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
 }
 
+export function toBeijingHour(nowMs) {
+  const dt = Number.isFinite(nowMs) ? new Date(nowMs) : new Date();
+  const fmt = new Intl.DateTimeFormat('en-GB', {
+    timeZone: CHINA_TZ,
+    hour: '2-digit',
+    hour12: false,
+  });
+  const h = Number(fmt.format(dt));
+  return Number.isFinite(h) ? h % 24 : 0;
+}
+
+function formatDateWithWeekday(isoDate) {
+  return `${isoDate.slice(5)}（${WEEKDAY_CN[isoWeekday(isoDate)] || ''}）`;
+}
+
+function isCourseIgnored(courseName, keywords) {
+  if (!Array.isArray(keywords) || keywords.length === 0) return false;
+  const target = String(courseName || '').trim().toLowerCase();
+  if (!target) return false;
+  return keywords.some((kw) => {
+    const cleaned = String(kw || '').trim().toLowerCase();
+    return cleaned && target.includes(cleaned);
+  });
+}
+
 export function buildSyncBlock({
   nowMs,
   todayIso,
@@ -148,6 +173,7 @@ export function buildSyncBlock({
   upcomingAssignments = [],
   scheduleData = null,
   exams = [],
+  radarOptions = {},
 }) {
   const lines = [];
   lines.push(SYNC_START_MARKER);
@@ -207,16 +233,28 @@ export function buildSyncBlock({
       alerts.push(`- ${urgency}：${courseTag}${t.name}（${t.deadline}，${formatCountdown(t.diffMs)}）`);
     }
   }
-  if (tomorrowSched.classes.length > 0) {
-    const first = tomorrowSched.classes[0];
-    const firstSlot = first.slots?.[0] || 99;
-    if (firstSlot <= 4) {
-      const startTime = BUPT_SLOT_TIMES[firstSlot - 1]?.[0] || '';
-      const morningTag = firstSlot <= 2 ? '🌅 明天有早八' : '🌤️ 明天上午有课';
-      alerts.push(
-        `- ${morningTag}：${first.name}（${formatSlotRange(first.slots)}，${first.room || '教室待定'}）${startTime ? `，记得提前定闹钟` : ''}`
-      );
+  const morningClassRadarEnabled = radarOptions?.morningClassRadarEnabled !== false;
+  const ignoreCourseKeywords = Array.isArray(radarOptions?.ignoreCourseKeywords)
+    ? radarOptions.ignoreCourseKeywords
+    : [];
+  if (morningClassRadarEnabled) {
+    const beijingHour = toBeijingHour(nowMs);
+    const pushMorningClassAlert = (label, isoDate, classes) => {
+      const visible = (classes || []).filter((c) => !isCourseIgnored(c?.name, ignoreCourseKeywords));
+      if (!visible.length) return;
+      const first = visible[0];
+      const firstSlot = first.slots?.[0] || 99;
+      if (firstSlot <= 4) {
+        const morningTag = firstSlot <= 2 ? `🌅 ${label}有早八` : `🌤️ ${label}上午有课`;
+        alerts.push(
+          `- ${morningTag}（${formatDateWithWeekday(isoDate)}）：${first.name}（${formatSlotRange(first.slots)}，${first.room || '教室待定'}）`
+        );
+      }
+    };
+    if (beijingHour < 8) {
+      pushMorningClassAlert('今天', todayIso, todaySched.classes);
     }
+    pushMorningClassAlert('明天', tomorrowIso, tomorrowSched.classes);
   }
   for (const e of enrichedExams) {
     if (e.daysUntil !== null && e.daysUntil >= 0 && e.daysUntil <= 14) {
@@ -228,7 +266,11 @@ export function buildSyncBlock({
   if (alerts.length) {
     lines.push(...alerts);
   } else {
-    lines.push('- 未来 72 小时内暂无紧急 DDL、上午课程或临近考试。');
+    lines.push(
+      morningClassRadarEnabled
+        ? '- 未来 72 小时内暂无紧急 DDL、上午课程或临近考试。'
+        : '- 未来 72 小时内暂无紧急 DDL 或临近考试（上午课雷达已关闭）。'
+    );
   }
   lines.push('');
 

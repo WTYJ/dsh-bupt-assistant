@@ -44,6 +44,8 @@ export const DEFAULT_CONFIG = Object.freeze({
   academicSync: Object.freeze({
     enabled: true,
     scheduleDays: 3,
+    morningClassRadarEnabled: true,
+    ignoreCourseKeywords: Object.freeze([]),
   }),
   exportMarkdown: Object.freeze({
     dir: '',
@@ -66,6 +68,25 @@ function clampInt(val, min, max, fallback) {
 
 function cleanStr(val, fallback = '') {
   return typeof val === 'string' ? val.trim() : fallback;
+}
+
+function cleanKeywordList(val, fallback = []) {
+  const rawList = Array.isArray(val)
+    ? val
+    : typeof val === 'string'
+      ? val.split(/[,，、;\n]+/)
+      : fallback;
+  if (!Array.isArray(rawList)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of rawList) {
+    const s = typeof item === 'string' ? item.trim() : '';
+    if (!s || seen.has(s)) continue;
+    seen.add(s);
+    out.push(s);
+    if (out.length >= 50) break;
+  }
+  return out;
 }
 
 function expandHome(p) {
@@ -109,6 +130,14 @@ export function normalizeConfig(raw = {}) {
           ? Boolean(academic.enabled)
           : DEFAULT_CONFIG.academicSync.enabled,
       scheduleDays: clampInt(academic.scheduleDays, 1, 7, DEFAULT_CONFIG.academicSync.scheduleDays),
+      morningClassRadarEnabled:
+        academic.morningClassRadarEnabled !== undefined
+          ? Boolean(academic.morningClassRadarEnabled)
+          : DEFAULT_CONFIG.academicSync.morningClassRadarEnabled,
+      ignoreCourseKeywords:
+        academic.ignoreCourseKeywords !== undefined
+          ? cleanKeywordList(academic.ignoreCourseKeywords)
+          : [...DEFAULT_CONFIG.academicSync.ignoreCourseKeywords],
     },
     exportMarkdown: {
       dir: cleanStr(exp.dir),

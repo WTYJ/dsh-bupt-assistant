@@ -199,9 +199,13 @@ export function createBuptAssistantPlugin(overrides = {}) {
                   const action = body?.action || 'saveSettings';
 
                   if (action === 'saveSettings') {
-                    const updated = saveLiveConfig(baseConfig, body?.patch || body);
+                    const patch = body?.patch || body;
+                    const updated = saveLiveConfig(baseConfig, patch);
                     runtimeConfig = updated;
                     syncEngine.applySchedule(updated);
+                    if (patch?.academicSync !== undefined) {
+                      syncEngine.rerenderFromCache?.();
+                    }
                     const updatedPaths = resolveEffectivePaths(updated);
                     const credentials = await keychain.getStatus(updatedPaths);
                     sendJson(response, 200, {
@@ -289,7 +293,7 @@ export function createBuptAssistantPlugin(overrides = {}) {
       };
 
       const installAgentCapabilities = ({ tools, systemPrompt }) => {
-        if (tools && typeof tools.register === 'function') {
+        if (tools && (typeof tools.include === 'function' || typeof tools.register === 'function')) {
           const refreshTool = Object.freeze({
             name: 'bupt_refresh_schedule',
             description:
@@ -366,12 +370,25 @@ export function createBuptAssistantPlugin(overrides = {}) {
             },
           });
 
-          tools.register(refreshTool, {
-            when: ({ agent } = {}) => {
+          if (typeof tools.include === 'function') {
+            const isVisibleForScope = (scope) => {
+              if (scope === undefined) return true;
               const cfg = getConfig();
-              return Boolean(cfg.enabled && isMatchingExportWorkspace(agent, cfg));
-            },
-          });
+              return Boolean(cfg.enabled && isMatchingExportWorkspace(scope, cfg));
+            };
+            tools.include({
+              get: (toolName, scope) =>
+                toolName === refreshTool.name && isVisibleForScope(scope) ? refreshTool : undefined,
+              getAll: (scope) => (isVisibleForScope(scope) ? [refreshTool] : []),
+            });
+          } else {
+            tools.register(refreshTool, {
+              when: ({ agent } = {}) => {
+                const cfg = getConfig();
+                return Boolean(cfg.enabled && isMatchingExportWorkspace(agent, cfg));
+              },
+            });
+          }
         }
 
         if (systemPrompt && typeof systemPrompt.context === 'function') {
@@ -401,7 +418,7 @@ export function createBuptAssistantPlugin(overrides = {}) {
                 lines.push(...radar.radarLines.slice(0, 8));
               }
               lines.push(
-                `说明：以上为本机同步的客观作业、课表与考试事实。如需获取最新状态，可调用 bupt_refresh_schedule 实时刷新，或查阅工作区内的 ${cfg.exportMarkdown.scheduleFileName}；请按当前会话自身风格自然提醒，避免重复播报同一事项。`,
+                `说明：以上仅为本机同步的客观作业、课表与考试事实参考（并非必须主动提醒的任务）。请严格结合用户个人习惯与历史记录判断——用户明确不去或无需催促的课程切勿拿来催早起、催上课或定闹钟，也避免重复播报同一事项；仅在确有需要时调用 bupt_refresh_schedule 刷新或查阅工作区内的 ${cfg.exportMarkdown.scheduleFileName}。`,
               );
               return lines.join('\n');
             },
