@@ -173,6 +173,7 @@ export function buildSyncBlock({
   upcomingAssignments = [],
   scheduleData = null,
   exams = [],
+  scheduleDays,
   radarOptions = {},
 }) {
   const lines = [];
@@ -217,14 +218,30 @@ export function buildSyncBlock({
       return a.daysUntil - b.daysUntil;
     });
 
-  // Compute today / tomorrow / day-after-tomorrow schedules
+  // Compute schedules for configured horizon (1..7 days) plus tomorrow for morning-class radar
+  const rawScheduleDays = Number(scheduleDays ?? radarOptions?.scheduleDays ?? 3);
+  const effectiveScheduleDays = Number.isFinite(rawScheduleDays)
+    ? Math.min(7, Math.max(1, Math.round(rawScheduleDays)))
+    : 3;
   const tomorrowIso = addDaysIso(todayIso, 1);
-  const dayAfterIso = addDaysIso(todayIso, 2);
-  const todaySched = filterScheduleForDate(scheduleData, todayIso);
-  const tomorrowSched = filterScheduleForDate(scheduleData, tomorrowIso);
-  const dayAfterSched = filterScheduleForDate(scheduleData, dayAfterIso);
+  const scheduleEntries = [];
+  for (let offset = 0; offset < effectiveScheduleDays; offset += 1) {
+    const iso = offset === 0 ? todayIso : addDaysIso(todayIso, offset);
+    const weekday = WEEKDAY_CN[isoWeekday(iso)];
+    const label =
+      offset === 0
+        ? `今天（${iso} ${weekday}）`
+        : offset === 1
+          ? `明天（${iso} ${weekday}）`
+          : offset === 2
+            ? `后天（${iso} ${weekday}）`
+            : `${iso} ${weekday}`;
+    scheduleEntries.push({ offset, iso, label, info: filterScheduleForDate(scheduleData, iso) });
+  }
+  const todaySched = scheduleEntries[0].info;
+  const tomorrowSched = scheduleEntries[1]?.info ?? filterScheduleForDate(scheduleData, tomorrowIso);
 
-  // 1. Alert Radar (high-priority items for Xiaoyu to notice at a glance)
+  // 1. Alert Radar (high-priority items to notice at a glance)
   const alerts = [];
   for (const t of enrichedTodos) {
     if (t.diffMs !== null && t.diffMs <= 72 * 3600 * 1000) {
@@ -299,7 +316,15 @@ export function buildSyncBlock({
   lines.push('');
 
   // 3. Recent Class Schedule
-  lines.push('### 📅 近期课表（今/明/后天）');
+  const scheduleHeading =
+    effectiveScheduleDays === 1
+      ? '### 📅 近期课表（今天）'
+      : effectiveScheduleDays === 2
+        ? '### 📅 近期课表（今/明天）'
+        : effectiveScheduleDays === 3
+          ? '### 📅 近期课表（今/明/后天）'
+          : `### 📅 近期课表（未来 ${effectiveScheduleDays} 天）`;
+  lines.push(scheduleHeading);
   if (!scheduleData) {
     lines.push(
       academicStatus?.configured === false
@@ -307,12 +332,7 @@ export function buildSyncBlock({
         : '- 暂无课表数据。'
     );
   } else {
-    const days = [
-      { label: `今天（${todayIso} ${WEEKDAY_CN[isoWeekday(todayIso)]}）`, info: todaySched },
-      { label: `明天（${tomorrowIso} ${WEEKDAY_CN[isoWeekday(tomorrowIso)]}）`, info: tomorrowSched },
-      { label: `后天（${dayAfterIso} ${WEEKDAY_CN[isoWeekday(dayAfterIso)]}）`, info: dayAfterSched },
-    ];
-    for (const { label, info } of days) {
+    for (const { label, info } of scheduleEntries) {
       const wk = info.week ? ` · 第${info.week}周` : '';
       if (!info.classes.length) {
         lines.push(`- **${label}${wk}**：没课`);

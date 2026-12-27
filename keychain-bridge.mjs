@@ -118,30 +118,39 @@ export async function saveCredentialToKeychain(paths, { service, username, passw
     );
 
     const outChunks = [];
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolvePromise(result);
+    };
+
     const timer = setTimeout(() => {
       child.kill('SIGTERM');
-      resolvePromise({
+      finish({
         ok: false,
         error: { code: 'TIMEOUT', message: '写入系统钥匙串超时，请确认系统未阻塞钥匙串授权弹窗。' },
       });
     }, 25000);
 
+    // Drain stderr without buffering or logging so uv warnings never fill the pipe buffer.
+    child.stderr?.resume();
+    child.stdin?.on('error', () => {});
     child.stdout.on('data', (c) => outChunks.push(c));
     child.on('error', () => {
-      clearTimeout(timer);
-      resolvePromise({
+      finish({
         ok: false,
         error: { code: 'SPAWN_ERROR', message: '无法启动 uv / Python 环境。' },
       });
     });
     child.on('close', () => {
-      clearTimeout(timer);
       const raw = Buffer.concat(outChunks).toString('utf8').trim();
       try {
         const parsed = JSON.parse(raw);
-        resolvePromise(parsed);
+        finish(parsed);
       } catch {
-        resolvePromise({
+        finish({
           ok: false,
           error: { code: 'KEYCHAIN_WRITE_ERROR', message: '写入系统钥匙串返回异常。' },
         });

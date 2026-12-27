@@ -1,6 +1,6 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 function defaultDshHome() {
   return process.env.DSH_HOME?.trim()
@@ -68,6 +68,24 @@ function clampInt(val, min, max, fallback) {
 
 function cleanStr(val, fallback = '') {
   return typeof val === 'string' ? val.trim() : fallback;
+}
+
+export function sanitizeSingleFileName(val, fallback = DEFAULT_CONFIG.exportMarkdown.scheduleFileName) {
+  if (typeof val !== 'string') return fallback;
+  const trimmed = val.trim();
+  if (
+    !trimmed
+    || isAbsolute(trimmed)
+    || trimmed.includes('/')
+    || trimmed.includes('\\')
+    || trimmed.includes(':')
+    || trimmed === '.'
+    || trimmed === '..'
+    || /[\u0000-\u001f\u007f]/u.test(trimmed)
+  ) {
+    return fallback;
+  }
+  return trimmed;
 }
 
 function cleanKeywordList(val, fallback = []) {
@@ -141,8 +159,10 @@ export function normalizeConfig(raw = {}) {
     },
     exportMarkdown: {
       dir: cleanStr(exp.dir),
-      scheduleFileName:
-        cleanStr(exp.scheduleFileName, DEFAULT_CONFIG.exportMarkdown.scheduleFileName) || '待办与日程.md',
+      scheduleFileName: sanitizeSingleFileName(
+        exp.scheduleFileName,
+        DEFAULT_CONFIG.exportMarkdown.scheduleFileName,
+      ),
     },
     contextInject: {
       enabled:
@@ -164,14 +184,23 @@ export function resolveEffectivePaths(cfg) {
     : defaultBuptAgentDir();
   const uvBin = cfg.paths?.uvBin ? expandHome(cfg.paths.uvBin) : defaultUvBin();
   const stateDir = cfg.configFile ? dirname(cfg.configFile) : defaultDataDir();
-  const scheduleFileName = cfg.exportMarkdown?.scheduleFileName || '待办与日程.md';
+  const scheduleFileName = sanitizeSingleFileName(
+    cfg.exportMarkdown?.scheduleFileName,
+    DEFAULT_CONFIG.exportMarkdown.scheduleFileName,
+  );
+  const candidateScheduleFile = resolve(exportDir, scheduleFileName);
+  const relSchedule = relative(exportDir, candidateScheduleFile);
+  const safeScheduleFile =
+    relSchedule && relSchedule !== '..' && !relSchedule.startsWith(`..${sep}`) && !isAbsolute(relSchedule)
+      ? candidateScheduleFile
+      : join(exportDir, DEFAULT_CONFIG.exportMarkdown.scheduleFileName);
 
   return {
     exportDir,
     buptAgentDir,
     uvBin,
     stateFile: join(stateDir, 'state.json'),
-    scheduleFile: join(exportDir, scheduleFileName),
+    scheduleFile: safeScheduleFile,
   };
 }
 
@@ -222,9 +251,18 @@ export function saveLiveConfig(baseConfig, patch = {}) {
       contextInject: next.contextInject,
       paths: next.paths,
     };
-    const tmp = `${next.configFile}.tmp.${process.pid}`;
-    writeFileSync(tmp, `${JSON.stringify(persisted, null, 2)}\n`, 'utf8');
-    renameSync(tmp, next.configFile);
+    const tmp = `${next.configFile}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
+    try {
+      writeFileSync(tmp, `${JSON.stringify(persisted, null, 2)}\n`, 'utf8');
+      renameSync(tmp, next.configFile);
+    } catch (err) {
+      try {
+        unlinkSync(tmp);
+      } catch {
+        // ignore temp cleanup errors
+      }
+      throw err;
+    }
   }
   return next;
 }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -477,6 +477,146 @@ test('morning-class radar shows exact weekday/date at early morning, honors igno
     md = readFileSync(join(env.ws, '待办与日程.md'), 'utf8');
     assert.match(md, /上午课雷达已关闭/);
     assert.match(md, /通信原理I/); // full schedule table below is still preserved
+
+    for (const c of cleanups) c();
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('scheduleDays renders configured horizon (1..7), scheduleFileName blocks path traversal, tool fails closed, and oversize body returns 413', async () => {
+  const env = createTempEnv();
+  try {
+    mkdirSync(env.ws, { recursive: true });
+    const routes = new Map();
+    const includedRegistries = [];
+    const cleanups = [];
+
+    const mockCtx = {
+      connection: ownerConnection,
+      effect(fn) {
+        const d = fn();
+        if (typeof d === 'function') cleanups.push(d);
+      },
+      webServer: {
+        register(route) {
+          routes.set(route.path, route.handler);
+          return () => routes.delete(route.path);
+        },
+      },
+      tools: {
+        include(registry) {
+          includedRegistries.push(registry);
+          return () => {};
+        },
+      },
+      systemPrompt: { context() {} },
+    };
+
+    const plugin = createBuptAssistantPlugin({
+      // 2026-12-21 Monday 10:00 Beijing (Week 16)
+      nowFn: () => new Date('2026-12-21T10:00:00+08:00'),
+      getCredentialStatus: async () => ({
+        ok: true,
+        ucloud: { configured: true },
+        academic: { configured: true },
+      }),
+      cliRunner: async (_paths, _sub, args) => {
+        const tool = args[0];
+        if (tool === 'ucloud.todos' || tool === 'ucloud.upcoming_assignments') {
+          return { ok: true, data: { items: [] } };
+        }
+        if (tool === 'academic.schedule') {
+          return {
+            ok: true,
+            data: {
+              term_start: '2026-09-07',
+              items: [
+                { name: '周一课程', teacher: 'A', room: '1-101', weekday: 1, slots: [1, 2], weeks: [16] },
+                { name: '周四课程', teacher: 'D', room: '4-404', weekday: 4, slots: [5, 6], weeks: [16] },
+                { name: '周五课程', teacher: 'E', room: '5-505', weekday: 5, slots: [7, 8], weeks: [16] },
+              ],
+            },
+          };
+        }
+        if (tool === 'academic.exams') {
+          return { ok: true, data: { items: [] } };
+        }
+        return { ok: false, error: { code: 'UNKNOWN', message: 'unknown' } };
+      },
+    });
+
+    plugin.apply(mockCtx, {
+      configFile: env.configFile,
+      autoSync: { enabled: false, syncOnStartup: false },
+      academicSync: { enabled: true, scheduleDays: 5 },
+      exportMarkdown: { dir: env.ws, scheduleFileName: '../escape.md' },
+      paths: { buptAgentDir: env.root },
+    });
+
+    const handler = routes.get(API_ROUTE);
+
+    // 1. Path traversal in scheduleFileName falls back to safe default filename inside exportDir
+    const syncCall = makeHttpMocks({ method: 'POST', body: { action: 'syncNow' } });
+    handler(syncCall.req, syncCall.res);
+    await syncCall.done;
+    assert.equal(syncCall.res.statusCode, 200);
+    assert.equal(existsSync(join(env.root, 'escape.md')), false);
+    const md5 = readFileSync(join(env.ws, '待办与日程.md'), 'utf8');
+    assert.match(md5, /### 📅 近期课表（未来 5 天）/);
+    assert.match(md5, /周一课程/);
+    assert.match(md5, /2026-12-24 周四/);
+    assert.match(md5, /周四课程/);
+    assert.match(md5, /2026-12-25 周五/);
+    assert.match(md5, /周五课程/);
+
+    // 2. Updating scheduleDays to 1 and changing export filename immediately rerenders from cache
+    const updateCall = makeHttpMocks({
+      method: 'POST',
+      body: {
+        action: 'saveSettings',
+        patch: {
+          academicSync: { scheduleDays: 1 },
+          exportMarkdown: { scheduleFileName: '自定义日程.md' },
+        },
+      },
+    });
+    handler(updateCall.req, updateCall.res);
+    await updateCall.done;
+    assert.equal(updateCall.res.statusCode, 200);
+    const md1 = readFileSync(join(env.ws, '自定义日程.md'), 'utf8');
+    assert.match(md1, /### 📅 近期课表（今天）/);
+    assert.match(md1, /周一课程/);
+    assert.doesNotMatch(md1, /周四课程/);
+    assert.doesNotMatch(md1, /周五课程/);
+
+    // 3. bupt_refresh_schedule fails closed when exec.agent is missing
+    const refreshTool = includedRegistries[0].get('bupt_refresh_schedule');
+    const noAgentRes = await refreshTool.execute({}, {});
+    assert.equal(noAgentRes.ok, false);
+    assert.match(noAgentRes.message, /不匹配/);
+
+    // 4. Oversize POST body returns 413 and pauses request stream
+    const req = new EventEmitter();
+    req.method = 'POST';
+    req.headers = { 'content-type': 'application/json' };
+    req.socket = { remoteAddress: '127.0.0.1' };
+    let paused = false;
+    req.pause = () => { paused = true; };
+    const headers = {};
+    let body = '';
+    const res = {
+      statusCode: 0,
+      setHeader(k, v) { headers[k.toLowerCase()] = v; },
+      end(chunk = '') { body += chunk; },
+    };
+    const pending = handler(req, res, { principal: { kind: 'owner' } });
+    req.emit('data', Buffer.alloc(70 * 1024, 'x'));
+    await pending;
+    assert.equal(res.statusCode, 413);
+    assert.equal(paused, true);
+    assert.equal(headers.connection, 'close');
+    assert.equal(JSON.parse(body).ok, false);
 
     for (const c of cleanups) c();
   } finally {

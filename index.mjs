@@ -55,24 +55,50 @@ function readJsonBody(request) {
   return new Promise((resolvePromise, reject) => {
     const chunks = [];
     let total = 0;
-    request.on('data', (chunk) => {
+    let settled = false;
+    const detach = () => {
+      request.removeListener?.('data', onData);
+      request.removeListener?.('end', onEnd);
+      request.removeListener?.('error', onError);
+    };
+    const onData = (chunk) => {
+      if (settled) return;
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       total += buf.length;
       if (total > 64 * 1024) {
-        reject(new Error('Payload too large'));
+        settled = true;
+        chunks.length = 0;
+        detach();
+        request.pause?.();
+        const err = new Error('Payload too large');
+        err.code = 'PAYLOAD_TOO_LARGE';
+        err.statusCode = 413;
+        reject(err);
         return;
       }
       chunks.push(buf);
-    });
-    request.on('end', () => {
+    };
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      detach();
       try {
         const text = Buffer.concat(chunks).toString('utf8');
         resolvePromise(text.trim() ? JSON.parse(text) : {});
       } catch (err) {
         reject(err);
       }
-    });
-    request.on('error', reject);
+    };
+    const onError = (err) => {
+      if (settled) return;
+      settled = true;
+      chunks.length = 0;
+      detach();
+      reject(err);
+    };
+    request.on('data', onData);
+    request.on('end', onEnd);
+    request.on('error', onError);
   });
 }
 
@@ -138,7 +164,10 @@ export function createBuptAssistantPlugin(overrides = {}) {
       syncEngine.applySchedule(runtimeConfig);
       if (runtimeConfig.enabled && runtimeConfig.autoSync.enabled && runtimeConfig.autoSync.syncOnStartup) {
         const startupTimer = setTimeout(() => {
-          syncEngine.syncNow({ reason: 'startup' });
+          const live = getConfig();
+          if (live.enabled && live.autoSync.enabled && live.autoSync.syncOnStartup) {
+            syncEngine.syncNow({ reason: 'startup' });
+          }
         }, 4000);
         if (typeof startupTimer.unref === 'function') startupTimer.unref();
         ctx?.effect?.(() => () => clearTimeout(startupTimer));
@@ -203,7 +232,7 @@ export function createBuptAssistantPlugin(overrides = {}) {
                     const updated = saveLiveConfig(baseConfig, patch);
                     runtimeConfig = updated;
                     syncEngine.applySchedule(updated);
-                    if (patch?.academicSync !== undefined) {
+                    if (updated.enabled && (patch?.academicSync !== undefined || patch?.exportMarkdown !== undefined)) {
                       syncEngine.rerenderFromCache?.();
                     }
                     const updatedPaths = resolveEffectivePaths(updated);
@@ -272,7 +301,11 @@ export function createBuptAssistantPlugin(overrides = {}) {
                 sendJson(response, 405, { ok: false, error: 'Method Not Allowed' });
               } catch (err) {
                 logger?.warn?.(`[${name}] API error: ${err?.message || err}`);
-                sendJson(response, 500, { ok: false, error: err?.message || 'Internal Error' });
+                const status = Number.isInteger(err?.statusCode) ? err.statusCode : 500;
+                if (err?.code === 'PAYLOAD_TOO_LARGE') {
+                  response.setHeader?.('Connection', 'close');
+                }
+                sendJson(response, status, { ok: false, error: err?.message || 'Internal Error' });
               }
             },
           });
@@ -338,7 +371,7 @@ export function createBuptAssistantPlugin(overrides = {}) {
                   message: '北邮个人助理插件当前已关闭。',
                 };
               }
-              if (exec?.agent && !isMatchingExportWorkspace(exec.agent, cfg)) {
+              if (!isMatchingExportWorkspace(exec?.agent, cfg)) {
                 return {
                   ok: false,
                   syncedAt: '',

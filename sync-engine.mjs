@@ -208,6 +208,9 @@ export function createSyncEngine({
 
   async function executeSync({ reason = 'manual' } = {}) {
     const cfg = getConfig();
+    if ((reason === 'startup' || reason === 'interval') && (!cfg.enabled || !cfg.autoSync?.enabled)) {
+      return { ok: false, skipped: true, reason: 'auto-sync-disabled' };
+    }
     const paths = resolveEffectivePaths(cfg);
     const now = nowFn();
     const nowMs = now.getTime();
@@ -270,6 +273,7 @@ export function createSyncEngine({
       upcomingAssignments: ucloudBundle.upcomingAssignments,
       scheduleData: academicBundle.scheduleData,
       exams: academicBundle.exams,
+      scheduleDays: cfg.academicSync?.scheduleDays ?? 3,
       radarOptions,
     });
 
@@ -392,6 +396,7 @@ export function createSyncEngine({
   function rerenderFromCache() {
     try {
       const cfg = getConfig();
+      if (!cfg.enabled) return false;
       const paths = resolveEffectivePaths(cfg);
       const prevState = readJsonSafe(paths.stateFile, null);
       if (!prevState || (!prevState.ucloud && !prevState.academic)) return false;
@@ -413,6 +418,7 @@ export function createSyncEngine({
         upcomingAssignments: prevState.ucloud?.upcomingAssignments || [],
         scheduleData: prevState.academic?.scheduleData || null,
         exams: prevState.academic?.exams || [],
+        scheduleDays: cfg.academicSync?.scheduleDays ?? 3,
         radarOptions,
       });
       const existingScheduleMd = existsSync(paths.scheduleFile)
